@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, TypeVar, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Union
 
 from django.contrib.postgres.indexes import BTreeIndex, GinIndex
 from django.db import models, transaction
@@ -275,24 +275,39 @@ class AttributeValueManager(models.Manager):
         results = []
         objects_not_in_db: list[AttributeValue] = []
 
-        # prepare a list that will save order index of attribute values
-        objects_enumerated = list(enumerate(objects_data))
-        query = self._prepare_query_for_bulk_operation(objects_data)
+        # build a dict keyed by (attribute_id, slug) for O(1) lookup
+        # 'first input with a given key wins' behavior preserved via pop(0)
+        # (attribute, slug) is the unique constraint on AttributeValue
+        match_index: Dict[Tuple[Any, Any], List[int]] = {}
+        for index, obj in enumerate(objects_data):
+            attr_obj = obj.get("attribute")
+            slug = obj.get("slug")
+            key = (
+                attr_obj.pk if hasattr(attr_obj, "pk") else attr_obj,
+                slug,
+            )
+            if key not in match_index:
+                match_index[key] = []
+            match_index[key].append(index)
 
         # iterate over all records in db and check if they match any of objects data
+        query = self._prepare_query_for_bulk_operation(objects_data)
         for record in query.iterator(chunk_size=1000):
-            # iterate over all objects data and check if they match any of records in db
-            for index, obj in objects_enumerated:
-                if self._is_correct_record(record, obj):
-                    # upon finding existing record add it to results
-                    results.append((index, record))
-                    # remove it from objects list, so it won't be added to new records
-                    objects_enumerated.remove((index, obj))
-
-                    break
+            key = (record.attribute_id, record.slug)
+            if key in match_index and match_index[key]:
+                # upon finding existing record add it to results
+                obj_index = match_index[key].pop(0)
+                original_obj = objects_data[obj_index]
+                results.append((obj_index, record))
 
         # add what is left to the list of new records
-        self._add_new_records(objects_enumerated, objects_not_in_db, results)
+        # objects still in match_index have no DB match and need to be created
+        self._add_new_records(
+            [(idx, objects_data[idx]) for key, indices in match_index.items() for idx in indices],
+            objects_not_in_db,
+            results,
+        )
+
         # sort results by index as db record order might be different from sort_order
         results.sort()
         results = [obj for index, obj in results]
@@ -315,32 +330,47 @@ class AttributeValueManager(models.Manager):
         objects_not_in_db: list[AttributeValue] = []
         objects_to_be_updated = []
         update_fields = set()
-        objects_enumerated = list(enumerate(objects_data))
-        query = self._prepare_query_for_bulk_operation(objects_data)
+
+        # build a dict keyed by (attribute_id, slug) for O(1) lookup
+        # 'first input with a given key wins' behavior preserved via pop(0)
+        # (attribute, slug) is the unique constraint on AttributeValue
+        match_index: Dict[Tuple[Any, Any], List[int]] = {}
+        for index, obj in enumerate(objects_data):
+            attr_obj = obj.get("attribute")
+            slug = obj.get("slug")
+            key = (
+                attr_obj.pk if hasattr(attr_obj, "pk") else attr_obj,
+                slug,
+            )
+            if key not in match_index:
+                match_index[key] = []
+            match_index[key].append(index)
 
         # iterate over all records in db and check if they match any of objects data
+        query = self._prepare_query_for_bulk_operation(objects_data)
         for record in query.iterator(chunk_size=1000):
-            # iterate over all objects data and check if they match any of records in db
-            for index, obj in objects_enumerated:
-                if self._is_correct_record(record, obj):
-                    # upon finding a matching record, update it with defaults
-                    for key, value in obj["defaults"].items():
-                        setattr(record, key, value)
-                        update_fields.add(key)
+            key = (record.attribute_id, record.slug)
+            if key in match_index and match_index[key]:
+                # upon finding a matching record, update it with defaults
+                obj_index = match_index[key].pop(0)
+                obj = objects_data[obj_index]
+                for field_name, value in obj["defaults"].items():
+                    setattr(record, field_name, value)
+                    update_fields.add(field_name)
 
-                    # add it to results and objects to be updated
-                    results.append((index, record))
+                # add it to results and objects to be updated
+                results.append((obj_index, record))
 
-                    # add it to objects to be updated, so it can be bulk updated later
-                    objects_to_be_updated.append(record)
-
-                    # remove it from objects data, so it won't be added to new records
-                    objects_enumerated.remove((index, obj))
-
-                    break
+                # add it to objects to be updated, so it can be bulk updated later
+                objects_to_be_updated.append(record)
 
         # add what is left to the list of new records
-        self._add_new_records(objects_enumerated, objects_not_in_db, results)
+        # objects still in match_index have no DB match and need to be created
+        self._add_new_records(
+            [(idx, objects_data[idx]) for key, indices in match_index.items() for idx in indices],
+            objects_not_in_db,
+            results,
+        )
 
         # sort results by index as db record order might be different from sort_order
         results.sort()
