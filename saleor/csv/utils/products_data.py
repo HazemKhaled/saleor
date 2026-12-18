@@ -209,50 +209,90 @@ def prepare_variants_relations_data(
 ) -> Dict[int, Dict[str, str]]:
     """Prepare data about variants relation fields for given queryset.
 
-    It return dict where key is a product pk, value is a dict with relation fields data.
+    It return dict where key is a variant pk, value is a dict with relation fields data.
     """
     attribute_fields = ProductExportFields.VARIANT_ATTRIBUTE_FIELDS
     warehouse_fields = ProductExportFields.WAREHOUSE_FIELDS
     channel_fields = ProductExportFields.VARIANT_CHANNEL_LISTING_FIELDS.copy()
 
     result_data: Dict[int, dict] = defaultdict(dict)
-    fields.add("variants__pk")
 
-    if attribute_ids:
-        fields.update(attribute_fields.values())
+    # 1. Media: separate query to avoid Cartesian product with stocks.
+    if "variants__media__image" in fields:
+        media_fields = {"variants__pk", "variants__media__image"}
+        image_uri_cache: Dict[str, str] = {}
+        for data in queryset.values(*media_fields).iterator():
+            pk = data.get("variants__pk")
+            if pk is None:
+                continue
+            image = data.get("variants__media__image")
+            if image:
+                # Cache image URIs to avoid rebuilding the same URL repeatedly
+                if image not in image_uri_cache:
+                    image_uri_cache[image] = build_absolute_uri(
+                        urljoin(settings.MEDIA_URL, image)
+                    )
+                uri = image_uri_cache[image]
+                if "variants__media__image" not in result_data[pk]:
+                    result_data[pk]["variants__media__image"] = set()
+                result_data[pk]["variants__media__image"].add(uri)
+
+    # 2. Stocks: filter by warehouse_ids at the DB level so the query only
+    #    returns stock rows for the selected warehouses.
     if warehouse_ids:
-        fields.update(warehouse_fields.values())
+        stock_fields = {"variants__pk"} | set(warehouse_fields.values())
+        warehouse_ids_str = [str(w) for w in warehouse_ids if w is not None]
+        stock_queryset = queryset.filter(
+            variants__stocks__warehouse__id__in=warehouse_ids_str
+        ).values(*stock_fields)
+        for data in stock_queryset.iterator():
+            pk = data.get("variants__pk")
+            if pk is None:
+                continue
+            stock_data = {k: v for k, v in data.items() if k != "variants__pk"}
+            result_data, _ = handle_warehouse_data(
+                pk, stock_data, warehouse_ids, result_data, warehouse_fields
+            )
+
+    # 3. Attributes
+    if attribute_ids:
+        attr_fields = {"variants__pk"} | set(attribute_fields.values())
+        for data in queryset.values(*attr_fields).iterator():
+            pk = data.get("variants__pk")
+            if pk is None:
+                continue
+            attr_data = {k: v for k, v in data.items() if k != "variants__pk"}
+            result_data, _ = handle_attribute_data(
+                pk, attr_data, attribute_ids, result_data, attribute_fields, "variant attribute"
+            )
+
+    # 4. Channels
     if channel_ids:
-        fields.update(channel_fields.values())
+        channel_pk_lookup = channel_fields["channel_pk"]
+        channel_slug_lookup = channel_fields["slug"]
+        # handle_channel_data pops pk and slug separately; pass only remaining labels
+        channel_field_labels = {
+            k: v
+            for k, v in channel_fields.items()
+            if k not in ("channel_pk", "slug")
+        }
+        ch_fields = {"variants__pk"} | set(channel_fields.values())
+        for data in queryset.values(*ch_fields).iterator():
+            pk = data.get("variants__pk")
+            if pk is None:
+                continue
+            channel_data = {k: v for k, v in data.items() if k != "variants__pk"}
+            result_data, _ = handle_channel_data(
+                pk,
+                channel_data,
+                channel_ids,
+                result_data,
+                channel_pk_lookup,
+                channel_slug_lookup,
+                channel_field_labels,
+            )
 
-    relations_data = queryset.values(*fields)
-
-    channel_pk_lookup = channel_fields.pop("channel_pk")
-    channel_slug_lookup = channel_fields.pop("slug")
-
-    for data in relations_data.iterator():
-        pk = data.get("variants__pk")
-        image = data.pop("variants__media__image", None)
-
-        result_data = add_image_uris_to_data(
-            pk, image, "variants__media__image", result_data
-        )
-        result_data, data = handle_attribute_data(
-            pk, data, attribute_ids, result_data, attribute_fields, "variant attribute"
-        )
-        result_data, data = handle_channel_data(
-            pk,
-            data,
-            channel_ids,
-            result_data,
-            channel_pk_lookup,
-            channel_slug_lookup,
-            channel_fields,
-        )
-        result_data, data = handle_warehouse_data(
-            pk, data, warehouse_ids, result_data, warehouse_fields
-        )
-
+    # Convert sets to sorted strings for final result
     result: Dict[int, Dict[str, str]] = {
         pk: {
             header: ", ".join(sorted(values)) if isinstance(values, set) else values
