@@ -264,9 +264,15 @@ def _order_assigned_attr_values(
             **instance_field_kwarg,
         ).iterator(chunk_size=1000)
     )
+    # Build a value_id -> position dict instead of using list.index() for O(1) lookups
+    values_order_dict = {
+        attr_id: {value_id: idx for idx, value_id in enumerate(value_ids)}
+        for attr_id, value_ids in values_order_map.items()
+    }
+
     for value in assigned_values:
         attribute_id = value_id_to_attribute_id[value.value_id]
-        value.sort_order = values_order_map[attribute_id].index(value.value_id)
+        value.sort_order = values_order_dict[attribute_id].get(value.value_id, 0)
 
     assignment_model.objects.bulk_update(assigned_values, ["sort_order"])
 
@@ -282,8 +288,14 @@ def _order_variant_assigned_attr_values(
         assignment_id__in=(a.pk for a in assignments),
         value_id__in=(v.pk for values in attr_val_map.values() for v in values),
     )
+    # Build a value_id -> position dict instead of using list.index() for O(1) lookups
+    values_order_dict = {
+        assignment_id: {value_id: idx for idx, value_id in enumerate(value_ids)}
+        for assignment_id, value_ids in values_order_map.items()
+    }
+
     for value in assigned_attrs_values:
-        value.sort_order = values_order_map[value.assignment_id].index(value.value_id)
+        value.sort_order = values_order_dict[value.assignment_id].get(value.value_id, 0)
 
         # While migrating to a new structure we need to make sure we also
         # copy the assigned variant to AssignedVariantAttributeValue
